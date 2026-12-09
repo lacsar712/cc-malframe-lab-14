@@ -22,6 +22,8 @@ def boot() -> None:
     ensure_users()
     ensure_db()
     seed_data()
+    from services.formal_lock import ensure_malformed_quarantine
+    ensure_malformed_quarantine("system")
 
 
 def json_bytes(data, status: int = 200):
@@ -120,6 +122,38 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
         except PermissionError:
             return json_bytes({"error": "未登录"}, 401) + (None, None, None)
         return json_bytes(gate.board()) + (None, None, None)
+    if method == "GET" and path == "/api/gate/guard":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        return json_bytes(gate.guard_overview()) + (None, None, None)
+    if method == "GET" and path == "/api/gate/reconciliation":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        return json_bytes(gate.reconciliation()) + (None, None, None)
+    if method == "GET" and path == "/api/gate/sniff-policy":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        return json_bytes(gate.sniff_policy()) + (None, None, None)
+    if method == "GET" and path == "/api/gate/metrics":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        from services.formal_lock import metrics_snapshot
+        return json_bytes(metrics_snapshot()) + (None, None, None)
+    if method == "GET" and path == "/api/gate/blocks":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        from services.formal_lock import block_log
+        return json_bytes({"items": block_log(200)}) + (None, None, None)
     if method == "POST" and path == "/api/gate/probe":
         try:
             require_login(req)
@@ -162,6 +196,28 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             return json_bytes({"error": "unknown codec action"}, 404) + (None, None, None)
         return json_bytes(res) + (None, None, None)
 
+    # 畸形包清理写口：现行样本 → 隔离区（钉死隔离结局，不做删除）
+    if path.startswith("/api/samples/") and path.endswith("/quarantine") and method == "POST":
+        try:
+            u = require_write(req)
+        except PermissionError as e:
+            return json_bytes({"error": str(e)}, 403) + (None, None, None)
+        parts = path.strip("/").split("/")
+        try:
+            item_id = int(parts[2])
+        except Exception:
+            return json_bytes({"error": "bad id"}, 400) + (None, None, None)
+        from services import samples_svc
+        try:
+            item = samples_svc.quarantine_malformed(
+                item_id, u["username"], str((body or {}).get("reason") or ""))
+        except ValueError as e:
+            return json_bytes({"error": str(e)}, 400) + (None, None, None)
+        except Exception as e:
+            code = getattr(e, "code", "formal_locked")
+            return json_bytes({"error": str(e), "code": code}, 409) + (None, None, None)
+        return json_bytes({"item": item}) + (None, None, None)
+
     from services import API_MAP
     for slug, modname in API_MAP.items():
         base = f"/api/{slug}"
@@ -189,6 +245,10 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
                 item = svc.create_item(body or {}, u["username"])
             except ValueError as e:
                 return json_bytes({"error": str(e)}, 400) + (None, None, None)
+            except Exception as e:
+                # 正式锁/隔离区/双口争用门闩：409，前端显式展示入库拒因
+                code = getattr(e, "code", "formal_locked")
+                return json_bytes({"error": str(e), "code": code}, 409) + (None, None, None)
             return json_bytes({"item": item}) + (None, None, None)
         if path.startswith(base + "/") and path.endswith("/status") and method == "POST":
             try:
@@ -205,6 +265,9 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
                 item = svc.update_status(item_id, str((body or {}).get("status") or ""), u["username"])
             except ValueError as e:
                 return json_bytes({"error": str(e)}, 400) + (None, None, None)
+            except Exception as e:
+                code = getattr(e, "code", "formal_locked")
+                return json_bytes({"error": str(e), "code": code}, 409) + (None, None, None)
             return json_bytes({"item": item}) + (None, None, None)
 
     return 404, b"not found", "text/plain", None, None, None

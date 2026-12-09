@@ -40,6 +40,19 @@ th, td { border-bottom: 1px solid var(--line); padding: 8px; text-align: left; f
 .chip.warn { background: #7f1d1d; color: #fecaca; }
 .chip.ok { background: #064e3b; color: #6ee7b7; }
 .status-pill { font-weight: 600; color: #5eead4; }
+.lamp { display: inline-flex; align-items: center; gap: 6px; padding: 3px 12px; border-radius: 999px;
+  font-size: .82rem; font-weight: 700; background: #134e4a; color: #ccfbf1; }
+.lamp::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: currentColor;
+  box-shadow: 0 0 8px currentColor; }
+.lamp.green { background: #064e3b; color: #6ee7b7; }
+.lamp.red { background: #7f1d1d; color: #fca5a5; }
+.lamp.muted { background: #334155; color: #94a3b8; }
+.warn-ink { color: #fca5a5; font-weight: 600; }
+.guard-metrics { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+.guard-h { color: #5eead4; font-size: .95rem; margin: 14px 0 6px; }
+.recon-mismatch { padding-left: 18px; }
+.quarantine-btn { background: #7f1d1d !important; color: #fecaca !important; cursor: pointer; border: none; }
+.guard-refresh { margin-left: auto; }
 @media (max-width: 720px) {
   .mf-main { padding: 14px 10px 20px; }
   .mf-bottom { justify-content: flex-start; overflow-x: auto; }

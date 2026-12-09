@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
-"""畸形字节流对抗编解码台 · 对抗报告。"""
+"""畸形字节流对抗编解码台 · 对抗报告。
+
+对抗册升正式即落永久正式锁（formal_lock），全链写口对该键冻结。
+"""
 from __future__ import annotations
 from typing import Any
 from db import audit, connect, now_iso
 from services.policy import validate_status
+from services import formal_lock as fl
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -58,13 +62,26 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
-    with connect() as conn:
+    rpt_no = str(old.get("rpt_no") or "")
+    # 正式锁永久化：已正式的对抗册禁止任何状态回改
+    if fl.lock_is_formal(rpt_no):
+        fl.log_block("fight_report", rpt_no, "正式对抗册禁止状态回改", actor)
+        raise fl.FormalWriteError("正式对抗册已落锁：状态禁止回改", "formal_locked")
+    # 统一走单写连接 + 全局写锁，避免跨连接写者交接
+    with fl._write_tx() as conn:
         conn.execute(
             "UPDATE fight_report SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
-        conn.commit()
-    audit("fight_report", item_id, "status", str(old.get("status")) + " -> " + status, actor)
+        conn.execute(
+            "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at)"
+            " VALUES (?,?,?,?,?,?)",
+            ("fight_report", item_id, "status",
+             str(old.get("status")) + " -> " + status, actor, now_iso()),
+        )
+    if status == "正式":
+        # 钉死结局：同链键全部永久落锁，无降级路径
+        fl.promote_report_formal(rpt_no, actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")

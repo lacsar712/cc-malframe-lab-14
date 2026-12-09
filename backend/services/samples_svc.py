@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
-"""畸形字节流对抗编解码台 · 样本入库。"""
+"""畸形字节流对抗编解码台 · 样本入库。
+
+正式对抗册下本写口冻结；畸形试档一律不得写入现行账册，只能进隔离区。
+"""
 from __future__ import annotations
 from typing import Any
 from db import audit, connect, now_iso
 from services.policy import validate_status
+from services import formal_lock as fl
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -31,24 +35,60 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
                 data["size_bytes"] = float(data["size_bytes"])
         except (TypeError, ValueError):
             pass
+    key = str(data.get("sample_tag") or "")
+    # 前置门闩：正式锁/隔离区/畸形试档，只读点查不占写事务
+    fl.precheck_fast("sample_inbound", key, data, actor)
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or "system"
     cols = ['sample_tag', 'blob_kind', 'size_bytes', 'fixture_path', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(c) for c in cols]
     ph = ", ".join("?" for _ in cols)
-    with connect() as conn:
+    # 键级租约串行：同键双口抢回写时后到者直接 409，绝不互相覆盖
+    with fl.guarded_write("sample_inbound", key, actor) as conn:
+        # 事务内二次确认，挡住前置检查与拿租约之间的状态翻转
+        fl.reject_if_blocked_locked(conn, "sample_inbound", key, data, actor)
         cur = conn.execute(
             "INSERT INTO sample_inbound (" + ", ".join(cols) + ") VALUES (" + ph + ")",
             values,
         )
-        conn.commit()
         item_id = int(cur.lastrowid)
-    audit("sample_inbound", item_id, "create", "样本入库写入", actor)
+        # 审计折叠进同一事务，整笔只 commit 一次
+        conn.execute(
+            "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at)"
+            " VALUES (?,?,?,?,?,?)",
+            ("sample_inbound", item_id, "create", "样本入库写入", actor, now_iso()),
+        )
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
     return item
+
+
+def quarantine_malformed(item_id: int, actor: str, reason: str = "") -> dict[str, Any]:
+    """清理结局：现行畸形包移入隔离区并从现行样本账册删除（同键唯一现行结局）。"""
+    old = get_item(item_id)
+    if not old:
+        raise ValueError("记录不存在")
+    if not fl.payload_is_malformed(old) and not reason:
+        raise ValueError("仅畸形包可执行隔离清理")
+    key = str(old.get("sample_tag") or "")
+    with fl.guarded_write("sample_inbound", key, actor) as conn:
+        row = conn.execute("SELECT * FROM sample_inbound WHERE id=?", (item_id,)).fetchone()
+        if row is None:
+            raise fl.FormalWriteError("记录已被其他写口处理", "contention")
+        cur = conn.execute(
+            "INSERT INTO mal_quarantine(sample_tag, blob_kind, size_bytes, fixture_path, reason,"
+            " origin_table, origin_id, actor, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                str(row["sample_tag"]), row["blob_kind"], row["size_bytes"], row["fixture_path"],
+                reason or "页面清理：畸形包移入隔离区", "sample_inbound", item_id, actor, now_iso(),
+            ),
+        )
+        qid = int(cur.lastrowid)
+        conn.execute("DELETE FROM sample_inbound WHERE id=?", (item_id,))
+    audit("mal_quarantine", qid, "quarantine", f"样本边清理畸形包 tag={key}", actor)
+    return {"quarantined_id": qid, "sample_tag": key}
 
 
 def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
@@ -58,13 +98,22 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
-    with connect() as conn:
+    key = str(old.get("sample_tag") or "")
+    probe = dict(old)
+    probe["status"] = status
+    fl.precheck_fast("sample_inbound", key, probe, actor)
+    with fl.guarded_write("sample_inbound", key, actor) as conn:
+        fl.reject_if_blocked_locked(conn, "sample_inbound", key, probe, actor)
         conn.execute(
             "UPDATE sample_inbound SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
-        conn.commit()
-    audit("sample_inbound", item_id, "status", str(old.get("status")) + " -> " + status, actor)
+        conn.execute(
+            "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at)"
+            " VALUES (?,?,?,?,?,?)",
+            ("sample_inbound", item_id, "status",
+             str(old.get("status")) + " -> " + status, actor, now_iso()),
+        )
     item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")

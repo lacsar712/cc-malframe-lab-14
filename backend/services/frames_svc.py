@@ -1,9 +1,14 @@
 # -*- coding: utf-8 -*-
-"""畸形字节流对抗编解码台 · 魔数与帧解析。"""
+"""畸形字节流对抗编解码台 · 魔数与帧解析（嗅探挂靠边写口）。
+
+与样本入库写口同受正式锁门闩：正式对抗册下畸形帧禁止回写，
+同 sample_tag 双口抢回写由键级租约串行。
+"""
 from __future__ import annotations
 from typing import Any
-from db import audit, connect, now_iso
+from db import connect, now_iso
 from services.policy import validate_status
+from services import formal_lock as fl
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -31,20 +36,27 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
                 data["magic_hex"] = float(data["magic_hex"])
         except (TypeError, ValueError):
             pass
+    # 挂靠键与样本边一致：同键双口抢回写互斥，正式锁下畸形帧禁写
+    key = str(data.get("sample_tag") or "")
+    fl.precheck_fast("frame_parse", key, data, actor)
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or "system"
     cols = ['frame_no', 'sample_tag', 'magic_hex', 'payload_len', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(c) for c in cols]
     ph = ", ".join("?" for _ in cols)
-    with connect() as conn:
+    with fl.guarded_write("frame_parse", key, actor) as conn:
+        fl.reject_if_blocked_locked(conn, "frame_parse", key, data, actor)
         cur = conn.execute(
             "INSERT INTO frame_parse (" + ", ".join(cols) + ") VALUES (" + ph + ")",
             values,
         )
-        conn.commit()
         item_id = int(cur.lastrowid)
-    audit("frame_parse", item_id, "create", "魔数与帧解析写入", actor)
+        conn.execute(
+            "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at)"
+            " VALUES (?,?,?,?,?,?)",
+            ("frame_parse", item_id, "create", "魔数与帧解析写入", actor, now_iso()),
+        )
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
@@ -58,13 +70,23 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
-    with connect() as conn:
+    key = str(old.get("sample_tag") or "")
+    probe = dict(old)
+    probe["status"] = status
+    # 正式锁下任何回写（含改成畸形态）一律拒
+    fl.precheck_fast("frame_parse", key, probe, actor)
+    with fl.guarded_write("frame_parse", key, actor) as conn:
+        fl.reject_if_blocked_locked(conn, "frame_parse", key, probe, actor)
         conn.execute(
             "UPDATE frame_parse SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
-        conn.commit()
-    audit("frame_parse", item_id, "status", str(old.get("status")) + " -> " + status, actor)
+        conn.execute(
+            "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at)"
+            " VALUES (?,?,?,?,?,?)",
+            ("frame_parse", item_id, "status",
+             str(old.get("status")) + " -> " + status, actor, now_iso()),
+        )
     item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
